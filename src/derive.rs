@@ -1,6 +1,7 @@
 use crate::cli::{
     ChainArg, EthereumTypeArg, NetworkArg, ScriptTypeArg, SolanaTypeArg, TronTypeArg,
 };
+use crate::gpu;
 use crate::model::DerivedAddress;
 use anyhow::{anyhow, bail, Context, Result};
 use bip39::Mnemonic;
@@ -30,6 +31,21 @@ pub struct DeriveOptions {
     pub ethereum_type: EthereumTypeArg,
     pub tron_type: TronTypeArg,
     pub solana_type: SolanaTypeArg,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvmAddressCandidate {
+    pub chain: ChainArg,
+    pub account: u32,
+    pub branch: u32,
+    pub index: u32,
+    pub branch_name: String,
+    pub derivation_path: String,
+    pub ethereum_type: Option<String>,
+    pub tron_type: Option<String>,
+    pub private_key_hex: Option<String>,
+    pub private_key_hex_0x: Option<String>,
+    pub private_scalar_bytes: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -145,12 +161,22 @@ fn ethereum_address_from_secret(secret: &SecretKey) -> String {
     format!("0x{}", hex::encode(&hash[12..]))
 }
 
+pub fn ethereum_address_from_hash(hash: &[u8; 32]) -> String {
+    format!("0x{}", hex::encode(&hash[12..]))
+}
+
 fn tron_hex_from_eth_addr(eth_address: &str) -> Result<String> {
     let normalized = eth_address.trim().trim_start_matches("0x");
     if normalized.len() != 40 {
         bail!("ethereum address length invalid for tron conversion");
     }
     Ok(format!("41{}", normalized.to_ascii_lowercase()))
+}
+
+pub fn tron_fields_from_hash(hash: &[u8; 32]) -> Result<(String, String)> {
+    let tron_hex = format!("41{}", hex::encode(&hash[12..]));
+    let tron_base58 = tron_base58_from_hex41(&tron_hex)?;
+    Ok((tron_base58, format!("0x{tron_hex}")))
 }
 
 fn double_sha256(data: &[u8]) -> [u8; 32] {
@@ -292,16 +318,7 @@ fn derive_one_ethereum(
     index: u32,
     include_secrets: bool,
 ) -> Result<DerivedAddress> {
-    let path_text = match opts.ethereum_type {
-        EthereumTypeArg::WalletIndex => {
-            let wallet_index = account
-                .checked_add(index)
-                .ok_or_else(|| anyhow!("ethereum wallet-index overflow"))?;
-            format!("m/44'/60'/0'/0/{wallet_index}")
-        }
-        EthereumTypeArg::BranchIndex => format!("m/44'/60'/{account}'/{branch}/{index}"),
-        EthereumTypeArg::AccountIndex => format!("m/44'/60'/{account}'/{index}"),
-    };
+    let path_text = ethereum_path_text(opts, account, branch, index)?;
     let child_secret = derive_secp_child(seed, &path_text)?;
     let address = ethereum_address_from_secret(&child_secret);
     let private_hex = include_secrets.then(|| secret_hex(&child_secret));
@@ -335,16 +352,7 @@ fn derive_one_tron(
     index: u32,
     include_secrets: bool,
 ) -> Result<DerivedAddress> {
-    let path_text = match opts.tron_type {
-        TronTypeArg::WalletIndex => {
-            let wallet_index = account
-                .checked_add(index)
-                .ok_or_else(|| anyhow!("tron wallet-index overflow"))?;
-            format!("m/44'/195'/0'/0/{wallet_index}")
-        }
-        TronTypeArg::BranchIndex => format!("m/44'/195'/{account}'/{branch}/{index}"),
-        TronTypeArg::AccountIndex => format!("m/44'/195'/{account}'/{index}"),
-    };
+    let path_text = tron_path_text(opts, account, branch, index)?;
 
     let child_secret = derive_secp_child(seed, &path_text)?;
     let eth_address = ethereum_address_from_secret(&child_secret);
@@ -371,6 +379,134 @@ fn derive_one_tron(
         private_key_seed_hex: None,
         private_key_base58: None,
     })
+}
+
+fn ethereum_path_text(opts: &DeriveOptions, account: u32, branch: u32, index: u32) -> Result<String> {
+    Ok(match opts.ethereum_type {
+        EthereumTypeArg::WalletIndex => {
+            let wallet_index = account
+                .checked_add(index)
+                .ok_or_else(|| anyhow!("ethereum wallet-index overflow"))?;
+            format!("m/44'/60'/0'/0/{wallet_index}")
+        }
+        EthereumTypeArg::BranchIndex => format!("m/44'/60'/{account}'/{branch}/{index}"),
+        EthereumTypeArg::AccountIndex => format!("m/44'/60'/{account}'/{index}"),
+    })
+}
+
+fn tron_path_text(opts: &DeriveOptions, account: u32, branch: u32, index: u32) -> Result<String> {
+    Ok(match opts.tron_type {
+        TronTypeArg::WalletIndex => {
+            let wallet_index = account
+                .checked_add(index)
+                .ok_or_else(|| anyhow!("tron wallet-index overflow"))?;
+            format!("m/44'/195'/0'/0/{wallet_index}")
+        }
+        TronTypeArg::BranchIndex => format!("m/44'/195'/{account}'/{branch}/{index}"),
+        TronTypeArg::AccountIndex => format!("m/44'/195'/{account}'/{index}"),
+    })
+}
+
+pub fn derive_evm_address_candidates(
+    seed: &[u8],
+    opts: &DeriveOptions,
+    account: u32,
+    branch: u32,
+    indices: &[u32],
+    include_secrets: bool,
+) -> Result<Vec<EvmAddressCandidate>> {
+    let mut out = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let (path_text, chain, ethereum_type, tron_type) = match opts.chain {
+            ChainArg::Ethereum => (
+                ethereum_path_text(opts, account, branch, index)?,
+                ChainArg::Ethereum,
+                Some(opts.ethereum_type.as_str().to_owned()),
+                None,
+            ),
+            ChainArg::Tron => (
+                tron_path_text(opts, account, branch, index)?,
+                ChainArg::Tron,
+                None,
+                Some(opts.tron_type.as_str().to_owned()),
+            ),
+            other => bail!("evm candidate derivation is unsupported for {}", other.as_str()),
+        };
+
+        let child_secret = derive_secp_child(seed, &path_text)?;
+        let private_hex = include_secrets.then(|| secret_hex(&child_secret));
+        out.push(EvmAddressCandidate {
+            chain,
+            account,
+            branch,
+            index,
+            branch_name: branch_name(branch),
+            derivation_path: path_text,
+            ethereum_type,
+            tron_type,
+            private_key_hex_0x: private_hex.as_ref().map(|v| format!("0x{v}")),
+            private_key_hex: private_hex,
+            private_scalar_bytes: child_secret.secret_bytes(),
+        });
+    }
+    Ok(out)
+}
+
+pub fn finalize_evm_candidates_with_hashes(
+    candidates: Vec<EvmAddressCandidate>,
+    hashes: &[[u8; 32]],
+) -> Result<Vec<DerivedAddress>> {
+    if candidates.len() != hashes.len() {
+        bail!(
+            "candidate/hash length mismatch: {} candidates vs {} hashes",
+            candidates.len(),
+            hashes.len()
+        );
+    }
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for (candidate, hash) in candidates.into_iter().zip(hashes.iter()) {
+        let (chain, script_type, address, provider_lookup_address) = match candidate.chain {
+            ChainArg::Ethereum => (
+                ChainArg::Ethereum.as_str().to_owned(),
+                "evm".to_owned(),
+                ethereum_address_from_hash(hash),
+                None,
+            ),
+            ChainArg::Tron => {
+                let (address, lookup) = tron_fields_from_hash(hash)?;
+                (
+                    ChainArg::Tron.as_str().to_owned(),
+                    "tron".to_owned(),
+                    address,
+                    Some(lookup),
+                )
+            }
+            other => bail!("evm candidate finalization is unsupported for {}", other.as_str()),
+        };
+
+        out.push(DerivedAddress {
+            chain,
+            account: candidate.account,
+            branch: candidate.branch,
+            index: candidate.index,
+            branch_name: candidate.branch_name,
+            script_type,
+            derivation_path: candidate.derivation_path,
+            address,
+            provider_lookup_address,
+            ethereum_type: candidate.ethereum_type,
+            tron_type: candidate.tron_type,
+            solana_type: None,
+            private_key_hex: candidate.private_key_hex,
+            private_key_hex_0x: candidate.private_key_hex_0x,
+            private_key_wif: None,
+            private_key_seed_hex: None,
+            private_key_base58: None,
+        });
+    }
+
+    Ok(out)
 }
 
 fn derive_one_solana(
@@ -436,16 +572,38 @@ pub fn derive_batch(
     }
 
     if use_gpu {
-        bail!(
-            "--gpu is not implemented yet in this build. Run without --gpu, or wire a CUDA backend before enabling it."
+        return gpu::derive_batch_cuda(
+            seed,
+            opts,
+            account,
+            branch,
+            start_index,
+            count,
+            include_secrets,
         );
     }
 
-    let mut out = Vec::with_capacity(count);
-    for offset in 0..count {
-        let idx = start_index
-            .checked_add(offset as u32)
-            .context("address index overflow")?;
+    let indices: Vec<u32> = (0..count)
+        .map(|offset| {
+            start_index
+                .checked_add(offset as u32)
+                .context("address index overflow")
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    derive_batch_with_indices(seed, opts, account, branch, &indices, include_secrets)
+}
+
+pub fn derive_batch_with_indices(
+    seed: &[u8],
+    opts: &DeriveOptions,
+    account: u32,
+    branch: u32,
+    indices: &[u32],
+    include_secrets: bool,
+) -> Result<Vec<DerivedAddress>> {
+    let mut out = Vec::with_capacity(indices.len());
+    for &idx in indices {
         let row = match opts.chain {
             ChainArg::Bitcoin => derive_one_bitcoin(seed, opts, account, branch, idx, include_secrets)?,
             ChainArg::Ethereum => {

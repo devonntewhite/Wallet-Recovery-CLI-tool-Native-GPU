@@ -12,11 +12,16 @@ use recovery_tool_gpu::scan::{scan_wallet, ScanConfig};
 use recovery_tool_gpu::slack::send_slack_message;
 use std::collections::BTreeMap;
 use std::fs;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing_subscriber::EnvFilter;
+
+const CUDA_HELPER_ENV: &str = "RECOVERY_TOOL_GPU_CUDA_HELPER";
+const CUDA_EMULATE_ENV: &str = "RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE";
+const CUDA_PROFILE_ENV: &str = "RECOVERY_TOOL_GPU_CUDA_PROFILE";
 
 fn provider_name(kind: ProviderKind) -> &'static str {
     match kind {
@@ -29,12 +34,31 @@ fn provider_name(kind: ProviderKind) -> &'static str {
     }
 }
 
-fn load_env(cli: &Cli) {
-    if let Some(path) = &cli.env_file {
-        let _ = dotenvy::from_path_override(path);
+fn parse_env_file_arg() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == OsString::from("--env-file") {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(text) = arg.to_str() {
+            if let Some(value) = text.strip_prefix("--env-file=") {
+                if !value.trim().is_empty() {
+                    return Some(PathBuf::from(value));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_env(env_file: Option<&Path>) -> Result<()> {
+    if let Some(path) = env_file {
+        dotenvy::from_path_override(path)
+            .with_context(|| format!("failed loading env file {}", path.display()))?;
     } else {
         dotenvy::dotenv().ok();
     }
+    Ok(())
 }
 
 fn env_trimmed(name: &str) -> Option<String> {
@@ -67,6 +91,38 @@ fn apply_env_fallbacks(cli: &mut Cli) {
     if cli.slack_webhook_url.is_none() {
         cli.slack_webhook_url = env_trimmed("BTC_RECOVERY_SLACK_WEBHOOK_URL")
             .or_else(|| env_trimmed("SLACK_WEBHOOK_URL"));
+    }
+}
+
+fn gpu_helper_path() -> Option<String> {
+    std::env::var(CUDA_HELPER_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn derivation_mode_summary(cli: &Cli) -> String {
+    if !cli.gpu {
+        return "CPU".to_owned();
+    }
+
+    let mode = match gpu_helper_path() {
+        Some(helper) => format!("GPU via helper {}", helper),
+        None => format!("GPU requested ({} is not set)", CUDA_HELPER_ENV),
+    };
+    if cli.gpu_emulate {
+        format!("{mode} [native emulation fallback enabled]")
+    } else {
+        mode
+    }
+}
+
+fn configure_runtime_flags(cli: &Cli) {
+    if cli.gpu_emulate {
+        std::env::set_var(CUDA_EMULATE_ENV, "1");
+    }
+    if cli.profile {
+        std::env::set_var(CUDA_PROFILE_ENV, "1");
     }
 }
 
@@ -255,6 +311,7 @@ async fn run_single(cli: &Cli, chains: &[ChainArg], accounts: &[u32]) -> Result<
     println!(
         "Privacy warning: querying public addresses can leak wallet metadata. Prefer self-hosted backends."
     );
+    println!("Derivation mode: {}", derivation_mode_summary(cli));
     let mnemonic_file = normalize_mnemonic_file_for_single(cli)?;
     let mnemonic_text = read_mnemonic(mnemonic_file.as_deref())?;
     let passphrase = read_passphrase(cli.passphrase_file.as_deref())?;
@@ -355,7 +412,7 @@ async fn run_batch(cli: &Cli, chains: &[ChainArg], accounts: &[u32]) -> Result<(
         .ok_or_else(|| anyhow!("run number overflow"))?;
 
     println!(
-        "Starting batch: runs={} run-range=#{}..#{} concurrency={} chains={} accounts={}",
+        "Starting batch: runs={} run-range=#{}..#{} concurrency={} chains={} accounts={} derivation={}",
         cli.runs,
         run_start,
         run_end,
@@ -369,7 +426,8 @@ async fn run_batch(cli: &Cli, chains: &[ChainArg], accounts: &[u32]) -> Result<(
             .iter()
             .map(|a| a.to_string())
             .collect::<Vec<_>>()
-            .join(",")
+            .join(","),
+        derivation_mode_summary(cli)
     );
 
     let webhook = cli.slack_webhook_resolved();
@@ -416,6 +474,7 @@ async fn run_batch(cli: &Cli, chains: &[ChainArg], accounts: &[u32]) -> Result<(
         run_end,
         continue_from_output_dir: cli.continue_from_output_dir,
         concurrency: cli.concurrency,
+        derivation: derivation_mode_summary(cli),
         provider: provider_name(cli.provider).to_owned(),
         network: cli.network.as_str().to_owned(),
         chains: chains.iter().map(|c| c.as_str().to_owned()).collect(),
@@ -491,6 +550,12 @@ async fn run_batch_job(
             .with_context(|| format!("failed writing {}", mnemonic_path.display()))?;
     }
 
+    println!(
+        "Run #{} starting: derivation={}",
+        run,
+        derivation_mode_summary(&cli)
+    );
+
     let scan = execute_scan(
         &cli,
         &mnemonic_text,
@@ -544,6 +609,7 @@ async fn run_batch_job(
                 run,
                 success: true,
                 exit: 0,
+                derivation: derivation_mode_summary(&cli),
                 used_addresses: result.summary.used_addresses,
                 lookup_errors: result.summary.error_count,
                 total_balance: result.summary.total_balance,
@@ -578,6 +644,7 @@ async fn run_batch_job(
                 run,
                 success: false,
                 exit: 1,
+                derivation: derivation_mode_summary(&cli),
                 used_addresses: 0,
                 lookup_errors: 1,
                 total_balance: 0,
@@ -592,7 +659,8 @@ async fn run_batch_job(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenvy::dotenv().ok();
+    let env_file = parse_env_file_arg();
+    load_env(env_file.as_deref())?;
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -600,8 +668,8 @@ async fn main() -> Result<()> {
         .init();
 
     let mut cli = Cli::parse();
-    load_env(&cli);
     apply_env_fallbacks(&mut cli);
+    configure_runtime_flags(&cli);
 
     validate_scan_bounds(
         cli.start_index,

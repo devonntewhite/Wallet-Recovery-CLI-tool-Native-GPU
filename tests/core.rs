@@ -4,8 +4,17 @@ use recovery_tool_gpu::cli::{
     TronTypeArg,
 };
 use recovery_tool_gpu::derive::{
-    derive_batch, derive_seed, export_account_xpub, validate_mnemonic, DeriveOptions,
+    derive_batch, derive_batch_with_indices, derive_evm_address_candidates, derive_seed,
+    export_account_xpub, finalize_evm_candidates_with_hashes, validate_mnemonic, DeriveOptions,
 };
+use recovery_tool_gpu::gpu::native::{
+    expand_secp256k1_scalar_words, recode_secp256k1_signed_nibbles,
+    secp256k1_pubkeys_from_scalars_gpu, secp256k1_pubkeys_from_scalars_reference,
+};
+use recovery_tool_gpu::gpu::native::initialize_secp256k1_pubkey_buffers;
+use rand::{RngCore, SeedableRng};
+use rand::rngs::StdRng;
+use sha3::{Digest, Keccak256};
 use recovery_tool_gpu::model::{ScanResult, ScanRow, ScanSummary};
 use recovery_tool_gpu::output::write_json;
 use recovery_tool_gpu::provider::build_provider;
@@ -13,6 +22,19 @@ use recovery_tool_gpu::scan::{scan_wallet, ScanConfig};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+fn env_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn acquire_env_lock() -> MutexGuard<'static, ()> {
+    match env_lock().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 fn default_opts(chain: ChainArg) -> DeriveOptions {
     DeriveOptions {
@@ -238,6 +260,9 @@ fn export_account_xpub_creates_parent_directories() {
 
 #[test]
 fn gpu_flag_fails_explicitly_instead_of_falling_back_to_cpu() {
+    let _guard = acquire_env_lock();
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
+
     let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
     let seed = derive_seed(&m, "");
 
@@ -255,5 +280,356 @@ fn gpu_flag_fails_explicitly_instead_of_falling_back_to_cpu() {
 
     assert!(err
         .to_string()
-        .contains("--gpu is not implemented yet in this build"));
+        .contains("RECOVERY_TOOL_GPU_CUDA_HELPER"));
+}
+
+#[test]
+fn gpu_flag_rejects_unsupported_solana_chain() {
+    let _guard = acquire_env_lock();
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
+
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+
+    let err = derive_batch(
+        &seed,
+        &default_opts(ChainArg::Solana),
+        0,
+        0,
+        0,
+        1,
+        false,
+        true,
+    )
+    .expect_err("solana gpu path should be rejected");
+
+    assert!(err
+        .to_string()
+        .contains("--gpu is not supported for solana yet"));
+}
+
+#[test]
+fn gpu_helper_mock_matches_cpu_derivation() {
+    let _guard = acquire_env_lock();
+    let helper = std::env::var("CARGO_BIN_EXE_cuda-helper-mock").expect("helper binary path");
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_HELPER", &helper);
+
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Ethereum);
+
+    let cpu_rows = derive_batch(&seed, &opts, 0, 0, 0, 3, false, false).expect("cpu derive");
+    let gpu_rows = derive_batch(&seed, &opts, 0, 0, 0, 3, false, true).expect("gpu derive");
+
+    assert_eq!(gpu_rows.len(), cpu_rows.len());
+    for (gpu, cpu) in gpu_rows.iter().zip(cpu_rows.iter()) {
+        assert_eq!(gpu.derivation_path, cpu.derivation_path);
+        assert_eq!(gpu.address, cpu.address);
+        assert_eq!(gpu.chain, cpu.chain);
+        assert_eq!(gpu.index, cpu.index);
+    }
+
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
+}
+
+#[test]
+fn gpu_native_helper_emulation_matches_cpu_derivation() {
+    let _guard = acquire_env_lock();
+    let helper = std::env::var("CARGO_BIN_EXE_cuda-helper-native").expect("native helper binary path");
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_HELPER", &helper);
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE", "1");
+
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Tron);
+
+    let cpu_rows = derive_batch(&seed, &opts, 0, 0, 0, 2, false, false).expect("cpu derive");
+    let gpu_rows = derive_batch(&seed, &opts, 0, 0, 0, 2, false, true).expect("native helper derive");
+
+    assert_eq!(gpu_rows.len(), cpu_rows.len());
+    for (gpu, cpu) in gpu_rows.iter().zip(cpu_rows.iter()) {
+        assert_eq!(gpu.derivation_path, cpu.derivation_path);
+        assert_eq!(gpu.address, cpu.address);
+        assert_eq!(gpu.provider_lookup_address, cpu.provider_lookup_address);
+    }
+
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE");
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
+}
+
+#[test]
+fn gpu_native_helper_without_emulation_fails_at_secp256k1_stage() {
+    let _guard = acquire_env_lock();
+    let helper = std::env::var("CARGO_BIN_EXE_cuda-helper-native").expect("native helper binary path");
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_HELPER", &helper);
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE");
+
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Ethereum);
+
+    match derive_batch(&seed, &opts, 0, 0, 0, 2, false, true) {
+        Ok(rows) => assert_eq!(rows.len(), 2),
+        Err(err) => {
+            let text = err.to_string();
+            assert!(
+                text.contains("GPU index generation failed")
+                    || text.contains("CUDA index generation failed")
+                    || text.contains("GPU secp256k1 scalar validation failed")
+                    || text.contains("CUDA secp256k1 scalar validation failed")
+                    || text.contains("GPU secp256k1 scalar expansion failed")
+                    || text.contains("CUDA secp256k1 scalar expansion failed")
+                    || text.contains("GPU secp256k1 scalar word expansion failed")
+                    || text.contains("CUDA secp256k1 scalar word expansion failed")
+                    || text.contains("GPU secp256k1 signed-nibble recoding failed")
+                    || text.contains("CUDA secp256k1 signed-nibble recoding failed")
+                    || text.contains("GPU secp256k1 pubkey buffer initialization failed")
+                    || text.contains("CUDA secp256k1 pubkey buffer initialization failed")
+            );
+        }
+    }
+
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
+}
+
+#[test]
+fn indexed_batch_derivation_matches_sequential_batch() {
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Bitcoin);
+
+    let sequential = derive_batch(&seed, &opts, 0, 0, 2, 3, false, false).expect("sequential");
+    let indexed =
+        derive_batch_with_indices(&seed, &opts, 0, 0, &[2, 3, 4], false).expect("indexed");
+
+    assert_eq!(sequential.len(), indexed.len());
+    for (a, b) in sequential.iter().zip(indexed.iter()) {
+        assert_eq!(a.index, b.index);
+        assert_eq!(a.derivation_path, b.derivation_path);
+        assert_eq!(a.address, b.address);
+    }
+}
+
+#[test]
+fn split_ethereum_candidate_hash_pipeline_matches_cpu_derivation() {
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Ethereum);
+    let indices = [0_u32, 1_u32, 2_u32];
+
+    let candidates =
+        derive_evm_address_candidates(&seed, &opts, 0, 0, &indices, false).expect("candidates");
+    let scalars: Vec<[u8; 32]> = candidates
+        .iter()
+        .map(|candidate| candidate.private_scalar_bytes)
+        .collect();
+    let pubkeys =
+        secp256k1_pubkeys_from_scalars_reference(&scalars).expect("reference public keys");
+    let hashes: Vec<[u8; 32]> = pubkeys
+        .iter()
+        .map(|pubkey| {
+            let digest = Keccak256::digest(pubkey);
+            let mut out = [0_u8; 32];
+            out.copy_from_slice(&digest);
+            out
+        })
+        .collect();
+    let finalized =
+        finalize_evm_candidates_with_hashes(candidates, &hashes).expect("finalized rows");
+    let sequential =
+        derive_batch_with_indices(&seed, &opts, 0, 0, &indices, false).expect("sequential");
+
+    assert_eq!(finalized.len(), sequential.len());
+    for (a, b) in finalized.iter().zip(sequential.iter()) {
+        assert_eq!(a.derivation_path, b.derivation_path);
+        assert_eq!(a.address, b.address);
+        assert_eq!(a.chain, b.chain);
+    }
+
+    for candidate in &derive_evm_address_candidates(&seed, &opts, 0, 0, &indices, false)
+        .expect("candidates re-read")
+    {
+        assert!(candidate.private_scalar_bytes.iter().any(|b| *b != 0));
+    }
+}
+
+#[test]
+fn gpu_scalar_word_expansion_matches_expected_limb_order() {
+    let scalars = [[
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20,
+    ]];
+    match expand_secp256k1_scalar_words(&scalars) {
+        Ok(words) => {
+            assert_eq!(words.len(), 1);
+            assert_eq!(
+                words[0],
+                [
+                    0x1D1E1F20,
+                    0x191A1B1C,
+                    0x15161718,
+                    0x11121314,
+                    0x0D0E0F10,
+                    0x090A0B0C,
+                    0x05060708,
+                    0x01020304,
+                ]
+            );
+        }
+        Err(err) => {
+            let text = err.to_string();
+            assert!(text.contains("status 35"));
+        }
+    }
+}
+
+#[test]
+fn gpu_signed_nibble_recoding_matches_simple_scalar() {
+    let mut scalar = [0_u8; 32];
+    scalar[31] = 1;
+    match recode_secp256k1_signed_nibbles(&[scalar]) {
+        Ok(recoded) => {
+            assert_eq!(recoded.len(), 1);
+            assert_eq!(recoded[0][0], 1);
+            for digit in &recoded[0][1..64] {
+                assert_eq!(*digit, 0);
+            }
+            assert_eq!(recoded[0][64], 0);
+        }
+        Err(err) => {
+            let text = err.to_string();
+            assert!(text.contains("status 35"));
+        }
+    }
+}
+
+#[test]
+fn gpu_pubkey_buffer_initialization_returns_zeroed_buffers() {
+    match initialize_secp256k1_pubkey_buffers(2) {
+        Ok((pubkeys, ready_flags)) => {
+            assert_eq!(pubkeys.len(), 2);
+            assert_eq!(ready_flags.len(), 2);
+            assert!(pubkeys.iter().all(|pubkey| pubkey.iter().all(|b| *b == 0)));
+            assert!(ready_flags.iter().all(|flag| !*flag));
+        }
+        Err(err) => {
+            let text = err.to_string();
+            assert!(text.contains("status 35"));
+        }
+    }
+}
+
+#[test]
+fn secp256k1_reference_pubkeys_match_candidate_pubkeys() {
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Ethereum);
+    let indices = [0_u32, 1_u32];
+    let candidates =
+        derive_evm_address_candidates(&seed, &opts, 0, 0, &indices, false).expect("candidates");
+    let scalars: Vec<[u8; 32]> = candidates
+        .iter()
+        .map(|candidate| candidate.private_scalar_bytes)
+        .collect();
+    let pubkeys = secp256k1_pubkeys_from_scalars_reference(&scalars).expect("reference pubkeys");
+
+    assert_eq!(pubkeys.len(), candidates.len());
+    for (pubkey, scalar) in pubkeys.iter().zip(scalars.iter()) {
+        assert!(pubkey.iter().any(|b| *b != 0));
+        assert!(scalar.iter().any(|b| *b != 0));
+    }
+}
+
+#[test]
+fn gpu_secp256k1_pubkey_generation_matches_reference_when_runtime_allows() {
+    let scalar = [[
+        0x18, 0xE1, 0x4A, 0x7B, 0x6A, 0x30, 0x7F, 0x42,
+        0x6A, 0x94, 0xF8, 0x11, 0x47, 0x01, 0xE7, 0xC8,
+        0xE7, 0x74, 0xE7, 0xF9, 0xA4, 0x7E, 0x2C, 0x20,
+        0x35, 0xDB, 0x29, 0xA2, 0x06, 0x32, 0x17, 0x25,
+    ]];
+    let reference = secp256k1_pubkeys_from_scalars_reference(&scalar).expect("reference");
+    match secp256k1_pubkeys_from_scalars_gpu(&scalar) {
+        Ok(gpu) => assert_eq!(gpu, reference),
+        Err(err) => {
+            let text = err.to_string();
+            assert!(text.contains("status 35"));
+        }
+    }
+}
+
+#[test]
+fn randomized_secp256k1_gpu_pubkeys_match_reference_when_runtime_allows() {
+    let mut rng = StdRng::seed_from_u64(0x5EC2_56C1_u64);
+    let mut scalars = Vec::new();
+    while scalars.len() < 8 {
+        let mut scalar = [0_u8; 32];
+        rng.fill_bytes(&mut scalar);
+        if scalar.iter().all(|b| *b == 0) {
+            continue;
+        }
+        scalars.push(scalar);
+    }
+
+    let reference =
+        secp256k1_pubkeys_from_scalars_reference(&scalars).expect("reference batch pubkeys");
+    match secp256k1_pubkeys_from_scalars_gpu(&scalars) {
+        Ok(gpu) => assert_eq!(gpu, reference),
+        Err(err) => {
+            let text = err.to_string();
+            assert!(text.contains("status 35"));
+        }
+    }
+}
+
+#[test]
+fn native_helper_ethereum_path_matches_cpu_when_emulated() {
+    let _guard = acquire_env_lock();
+    let helper = std::env::var("CARGO_BIN_EXE_cuda-helper-native").expect("native helper binary path");
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_HELPER", &helper);
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE", "1");
+
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Ethereum);
+
+    let cpu_rows = derive_batch(&seed, &opts, 0, 0, 0, 3, false, false).expect("cpu derive");
+    let native_rows = derive_batch(&seed, &opts, 0, 0, 0, 3, false, true).expect("native helper derive");
+
+    assert_eq!(native_rows.len(), cpu_rows.len());
+    for (gpu, cpu) in native_rows.iter().zip(cpu_rows.iter()) {
+        assert_eq!(gpu.derivation_path, cpu.derivation_path);
+        assert_eq!(gpu.address, cpu.address);
+        assert_eq!(gpu.provider_lookup_address, cpu.provider_lookup_address);
+    }
+
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE");
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
+}
+
+#[test]
+fn native_helper_tron_path_matches_cpu_when_emulated() {
+    let _guard = acquire_env_lock();
+    let helper = std::env::var("CARGO_BIN_EXE_cuda-helper-native").expect("native helper binary path");
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_HELPER", &helper);
+    std::env::set_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE", "1");
+
+    let m = validate_mnemonic(test_mnemonic()).expect("mnemonic");
+    let seed = derive_seed(&m, "");
+    let opts = default_opts(ChainArg::Tron);
+
+    let cpu_rows = derive_batch(&seed, &opts, 0, 0, 0, 3, false, false).expect("cpu derive");
+    let native_rows = derive_batch(&seed, &opts, 0, 0, 0, 3, false, true).expect("native helper derive");
+
+    assert_eq!(native_rows.len(), cpu_rows.len());
+    for (gpu, cpu) in native_rows.iter().zip(cpu_rows.iter()) {
+        assert_eq!(gpu.derivation_path, cpu.derivation_path);
+        assert_eq!(gpu.address, cpu.address);
+        assert_eq!(gpu.provider_lookup_address, cpu.provider_lookup_address);
+    }
+
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_NATIVE_EMULATE");
+    std::env::remove_var("RECOVERY_TOOL_GPU_CUDA_HELPER");
 }

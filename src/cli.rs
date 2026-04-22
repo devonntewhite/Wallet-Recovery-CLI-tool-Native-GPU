@@ -180,7 +180,7 @@ pub struct Cli {
     pub accounts: Option<String>,
     #[arg(long, default_value = "bitcoin")]
     pub chains: String,
-    #[arg(long, value_enum, default_value_t = ScriptTypeArg::Legacy)]
+    #[arg(long, value_enum, default_value_t = ScriptTypeArg::Segwit)]
     pub script_type: ScriptTypeArg,
     #[arg(long, value_enum, default_value_t = EthereumTypeArg::WalletIndex)]
     pub ethereum_type: EthereumTypeArg,
@@ -234,6 +234,10 @@ pub struct Cli {
     pub xpub_out: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     pub gpu: bool,
+    #[arg(long, default_value_t = false)]
+    pub gpu_emulate: bool,
+    #[arg(long, default_value_t = false)]
+    pub profile: bool,
     #[arg(long)]
     pub slack_webhook_url: Option<String>,
     #[arg(long, default_value_t = 10)]

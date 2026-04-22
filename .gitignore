@@ -10,6 +10,7 @@ Cargo.lock
 secrets/
 batch-out/
 out/
+temp/
 
 # Editor and OS files
 .vscode/

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Native wallet recovery scanner with optional CUDA path and local indexed backend adapters."
+build = "build.rs"
+default-run = "recovery-tool-gpu"
 
 [features]
 default = []
@@ -33,3 +35,5 @@ sha3 = "0.10"
 tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "time", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[build-dependencies]
